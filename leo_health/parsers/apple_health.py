@@ -69,18 +69,41 @@ class _HealthHandler(xml.sax.handler.ContentHandler):
         "HKWorkoutActivityTypeFunctionalStrengthTraining": "functional_strength",
     }
 
+    # Distance statistics types to look for in <WorkoutStatistics>
+    DISTANCE_STAT_TYPES = {
+        "HKQuantityTypeIdentifierDistanceWalkingRunning",
+        "HKQuantityTypeIdentifierDistanceCycling",
+        "HKQuantityTypeIdentifierDistanceSwimming",
+        "HKQuantityTypeIdentifierDistanceDownhillSnowSports",
+        "HKQuantityTypeIdentifierDistanceCrossCountrySkiing",
+        "HKQuantityTypeIdentifierDistanceRowing",
+    }
+    ENERGY_STAT_TYPES = {
+        "HKQuantityTypeIdentifierActiveEnergyBurned",
+        "HKQuantityTypeIdentifierBasalEnergyBurned",
+    }
+
     def __init__(self):
         super().__init__()
         self.heart_rate: list[dict] = []
         self.hrv: list[dict] = []
         self.sleep: list[dict] = []
         self.workouts: list[dict] = []
+        # Track current workout for <WorkoutStatistics> children
+        self._current_workout: dict | None = None
 
     def startElement(self, name: str, attrs):
         if name == "Record":
             self._handle_record(attrs)
         elif name == "Workout":
             self._handle_workout(attrs)
+        elif name == "WorkoutStatistics":
+            self._handle_workout_statistics(attrs)
+
+    def endElement(self, name: str):
+        if name == "Workout" and self._current_workout is not None:
+            self.workouts.append(self._current_workout)
+            self._current_workout = None
 
     def _handle_record(self, attrs):
         rtype = attrs.get("type", "")
@@ -141,18 +164,80 @@ class _HealthHandler(xml.sax.handler.ContentHandler):
         activity = self.WORKOUT_TYPES.get(activity_raw, activity_raw.replace("HKWorkoutActivityType", "").lower())
         duration_raw = attrs.get("duration")
         distance_raw = attrs.get("totalDistance")
+        distance_unit = attrs.get("totalDistanceUnit", "km")
         energy_raw = attrs.get("totalEnergyBurned")
+        energy_unit = attrs.get("totalEnergyBurnedUnit", "kcal")
 
-        self.workouts.append({
+        # Convert distance to km based on the declared unit
+        distance_km = None
+        if distance_raw:
+            dist_val = float(distance_raw)
+            if distance_unit == "mi":
+                distance_km = round(dist_val * 1.60934, 3)
+            elif distance_unit == "m":
+                distance_km = round(dist_val / 1000.0, 3)
+            else:  # "km" or unrecognised — treat as km
+                distance_km = round(dist_val, 3)
+
+        # Convert energy to kcal based on the declared unit
+        calories = None
+        if energy_raw:
+            energy_val = float(energy_raw)
+            if energy_unit in ("kJ", "kj"):
+                calories = round(energy_val / 4.184, 1)
+            else:  # "kcal", "Cal" — both mean kilocalories
+                calories = round(energy_val, 1)
+
+        self._current_workout = {
             "source": "apple_health",
             "activity": activity,
             "duration_minutes": round(float(duration_raw), 2) if duration_raw else None,
-            "distance_km": round(float(distance_raw) * 1.60934, 3) if distance_raw else None,
-            "calories": round(float(energy_raw), 1) if energy_raw else None,
+            "distance_km": distance_km,
+            "calories": calories,
             "recorded_at": _iso(attrs.get("startDate", "")),
             "end": _iso(attrs.get("endDate", "")),
             "device": attrs.get("sourceName", ""),
-        })
+        }
+
+    def _handle_workout_statistics(self, attrs):
+        """Handle <WorkoutStatistics> child elements (iOS 16+).
+        These provide per-metric sums and may override or supplement the
+        top-level totalDistance / totalEnergyBurned attributes."""
+        if self._current_workout is None:
+            return
+
+        stat_type = attrs.get("type", "")
+        sum_raw = attrs.get("sum")
+        unit = attrs.get("unit", "")
+
+        if not sum_raw:
+            return
+
+        # Distance statistics
+        if stat_type in self.DISTANCE_STAT_TYPES:
+            dist_val = float(sum_raw)
+            if unit == "mi":
+                dist_km = round(dist_val * 1.60934, 3)
+            elif unit == "m":
+                dist_km = round(dist_val / 1000.0, 3)
+            else:
+                dist_km = round(dist_val, 3)
+            # Prefer WorkoutStatistics over the top-level attribute
+            self._current_workout["distance_km"] = dist_km
+
+        # Energy statistics
+        elif stat_type in self.ENERGY_STAT_TYPES:
+            energy_val = float(sum_raw)
+            if unit in ("kJ", "kj"):
+                cal = round(energy_val / 4.184, 1)
+            else:
+                cal = round(energy_val, 1)
+            # Accumulate if multiple energy types, otherwise set
+            existing = self._current_workout.get("calories")
+            if existing is not None and stat_type != "HKQuantityTypeIdentifierActiveEnergyBurned":
+                self._current_workout["calories"] = round(existing + cal, 1)
+            else:
+                self._current_workout["calories"] = cal
 
 
 # ── GPX route parser ──────────────────────────────────────────────────────────
