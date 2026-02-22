@@ -538,7 +538,12 @@ def api_workouts(days=30):
                ) AS max_hr
         FROM workouts w
         WHERE w.recorded_at >= ?
-        GROUP BY w.recorded_at, w.activity, w.source
+          AND w.rowid = (
+                SELECT MIN(w2.rowid) FROM workouts w2
+                WHERE w2.recorded_at = w.recorded_at
+                  AND w2.activity IS w.activity
+                  AND COALESCE(w2.source,'') = COALESCE(w.source,'')
+          )
         ORDER BY w.recorded_at DESC
         LIMIT 60
     """, (_since(days),))
